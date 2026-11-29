@@ -4,9 +4,16 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Frontenac Marine Gear Hub</title>
-    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%234f46e5' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='5' r='3'/%3E%3Cpath d='M12 22V8'/%3E%3Cpath d='M5 12H2a10 10 0 0 0 20 0h-3'/%3E%3C/svg%3E">
+    <!-- Versions are pinned in the URL. cdn.tailwindcss.com and unpkg both serve "latest" without one. -->
+    <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-    <script src="https://unpkg.com/@phosphor-icons/web"></script>
+    <!-- Phosphor: only the regular (ph) and fill (ph-fill) weights are used here, so load those
+         two directly instead of the unpinned loader script, which injected all six weights at runtime. -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@phosphor-icons/web@2.1.2/src/regular/style.css">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@phosphor-icons/web@2.1.2/src/fill/style.css">
 
     <style>
         body { font-family: 'Outfit', sans-serif; background-color: #f1f5f9; }
@@ -74,20 +81,42 @@
         .stock-good { background: #ecfdf5; color: #065f46; border-color: #a7f3d0; }
         .stock-low { background: #fffbeb; color: #92400e; border-color: #fde68a; }
         .stock-empty { background: #fef2f2; color: #991b1b; border-color: #fecaca; }
+
+        .bin-card:focus-visible { outline: 3px solid #4f46e5; outline-offset: 3px; }
+        .toast-in { animation: toastIn 0.22s cubic-bezier(0.16, 1, 0.3, 1); }
+        .toast-out { animation: toastOut 0.18s ease forwards; }
+        @keyframes toastIn {
+            from { opacity: 0; transform: translateY(8px) scale(0.98); }
+            to { opacity: 1; transform: translateY(0) scale(1); }
+        }
+        @keyframes toastOut {
+            to { opacity: 0; transform: translateY(6px) scale(0.98); }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            .modal-enter, .toast-in, .toast-out { animation: none; }
+            .btn-hover:hover, .bin-card:hover { transform: none; }
+        }
     </style>
 </head>
 <body class="h-full text-slate-900 antialiased">
 
 <div id="signInOverlay" class="fixed inset-0 z-[100] flex items-center justify-center bg-slate-100">
-    <div class="bg-white rounded-2xl shadow-xl p-8 max-w-sm w-full mx-4 text-center border border-slate-200">
+    <div class="bg-white rounded-2xl shadow-xl p-8 max-w-sm w-full mx-4 text-center border border-slate-200" role="dialog" aria-modal="true" aria-labelledby="signInTitle">
         <div class="w-16 h-16 mx-auto mb-4 rounded-full bg-indigo-100 flex items-center justify-center text-indigo-600">
             <i class="ph ph-lock-key text-3xl"></i>
         </div>
-        <h2 class="text-xl font-bold mb-2">Sign In Required</h2>
+        <h2 id="signInTitle" class="text-xl font-bold mb-2">Sign In Required</h2>
         <p class="text-sm text-slate-500 mb-6">Sign in with your ArcGIS Online account to access the Hub.</p>
-        <button onclick="handleSignIn()" class="w-full px-4 py-3 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 btn-hover flex items-center justify-center gap-2">
+        <button data-action="handleSignIn" class="w-full px-4 py-3 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 btn-hover flex items-center justify-center gap-2">
             <i class="ph ph-sign-in text-lg"></i> Sign In with ArcGIS
         </button>
+    </div>
+</div>
+
+<div id="appLoading" class="hidden fixed inset-0 z-[90] bg-slate-100/80 backdrop-blur-sm items-center justify-center" role="status" aria-live="polite">
+    <div class="flex flex-col items-center gap-3 text-slate-600">
+        <i class="ph ph-circle-notch text-3xl animate-spin text-indigo-600"></i>
+        <p class="text-sm font-semibold">Loading gear data…</p>
     </div>
 </div>
 
@@ -106,21 +135,21 @@
                 <div class="w-8 h-8 rounded-full bg-indigo-100 flex items-center justify-center text-indigo-700 text-sm font-bold ring-2 ring-white" id="userAvatar">?</div>
                 <span id="userDisplayName" class="text-sm font-semibold text-slate-700">Loading...</span>
             </div>
-            <button id="signOutBtn" onclick="handleSignOut()" class="hidden px-3 py-2 rounded-full text-sm font-semibold bg-slate-200 hover:bg-slate-300 text-slate-700 btn-hover items-center gap-1.5">
+            <button id="signOutBtn" data-action="handleSignOut" class="hidden px-3 py-2 rounded-full text-sm font-semibold bg-slate-200 hover:bg-slate-300 text-slate-700 btn-hover items-center gap-1.5">
                 <i class="ph ph-sign-out"></i> Sign Out
             </button>
         </div>
     </header>
 
-    <nav class="inline-flex bg-white border border-slate-200 p-1.5 rounded-2xl mb-8 self-start flex-wrap gap-1 shadow-md" role="tablist">
-        <button id="tab-requests" class="nav-tab px-4 py-2 rounded-xl text-sm font-semibold transition-all bg-indigo-50 text-indigo-700 shadow-sm flex items-center gap-2" onclick="switchTab('requests')">
+    <nav class="inline-flex bg-white border border-slate-200 p-1.5 rounded-2xl mb-8 self-start flex-wrap gap-1 shadow-md" role="tablist" aria-label="Hub sections">
+        <button id="tab-requests" role="tab" aria-controls="panel-requests" aria-selected="true" tabindex="0" class="nav-tab px-4 py-2 rounded-xl text-sm font-semibold transition-all bg-indigo-50 text-indigo-700 shadow-sm flex items-center gap-2" data-action="switchTab" data-param="requests">
             <i class="ph ph-clipboard-text text-lg"></i> Requests 
             <span class="px-1.5 py-0.5 rounded-md bg-indigo-100 text-indigo-700 text-xs font-bold" id="navPendingCount">0</span>
         </button>
-        <button id="tab-storage" class="nav-tab px-4 py-2 rounded-xl text-sm font-semibold transition-all text-slate-600 hover:text-slate-800 hover:bg-slate-50 flex items-center gap-2" onclick="switchTab('storage')">
+        <button id="tab-storage" role="tab" aria-controls="panel-storage" aria-selected="false" tabindex="-1" class="nav-tab px-4 py-2 rounded-xl text-sm font-semibold transition-all text-slate-600 hover:text-slate-800 hover:bg-slate-50 flex items-center gap-2" data-action="switchTab" data-param="storage">
             <i class="ph ph-warehouse text-lg"></i> Storage Room
         </button>
-        <button id="tab-audit" class="nav-tab px-4 py-2 rounded-xl text-sm font-semibold transition-all text-slate-600 hover:text-slate-800 hover:bg-slate-50 flex items-center gap-2" onclick="switchTab('audit')">
+        <button id="tab-audit" role="tab" aria-controls="panel-audit" aria-selected="false" tabindex="-1" class="nav-tab px-4 py-2 rounded-xl text-sm font-semibold transition-all text-slate-600 hover:text-slate-800 hover:bg-slate-50 flex items-center gap-2" data-action="switchTab" data-param="audit">
             <i class="ph ph-shield-check text-lg"></i> Audit Log
         </button>
     </nav>
@@ -128,20 +157,20 @@
     <main class="flex-1">
         
         <div id="dataErrorBanner" class="hidden"></div>
-        <section id="panel-requests" class="view-panel">
+        <section id="panel-requests" class="view-panel" role="tabpanel" aria-labelledby="tab-requests">
             <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-6 gap-3">
                 <div>
                     <h2 class="text-lg font-bold flex items-center gap-2">Staff Uniform Requests</h2>
                     <p class="text-xs text-slate-500 mt-0.5">Submissions from Survey123 intake form</p>
                 </div>
-                <button onclick="openInviteModal()" class="px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 btn-hover flex items-center gap-2 shadow-sm">
+                <button data-action="openInviteModal" class="px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 btn-hover flex items-center gap-2 shadow-sm">
                     <i class="ph ph-paper-plane-tilt"></i> Invite Staff
                 </button>
             </div>
             <div id="pendingRequestsContainer" class="space-y-4"></div>
             
             <div class="mt-10 border border-slate-300 rounded-2xl bg-white overflow-hidden shadow-md">
-                <button class="w-full px-6 py-4 flex justify-between items-center hover:bg-slate-50" onclick="toggleArchive()">
+                <button class="w-full px-6 py-4 flex justify-between items-center hover:bg-slate-50" data-action="toggleArchive">
                     <span class="text-sm font-bold flex items-center gap-2">
                         <i class="ph ph-archive text-slate-400"></i> Completed Archive 
                         <span class="px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-600 text-xs font-bold" id="resolvedCountBadge">0</span>
@@ -151,14 +180,14 @@
                 <div id="archiveContent" class="hidden border-t border-slate-200 p-6 bg-slate-50">
                     <div class="mb-6 relative">
                         <i class="ph ph-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"></i>
-                        <input type="text" id="archiveSearch" class="w-full pl-10 pr-4 py-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500 outline-none" placeholder="Search archive..." oninput="renderRequests()">
+                        <input type="text" id="archiveSearch" aria-label="Search completed requests" class="w-full pl-10 pr-4 py-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500 outline-none" placeholder="Search archive..." data-action="triggerArchiveSearch" data-param="self">
                     </div>
                     <div id="archiveRequestsContainer" class="space-y-4"></div>
                 </div>
             </div>
         </section>
 
-        <section id="panel-storage" class="view-panel hidden">
+        <section id="panel-storage" class="view-panel hidden" role="tabpanel" aria-labelledby="tab-storage">
             <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-8 gap-4">
                 <div>
                     <h2 class="text-xl font-bold flex items-center gap-2"><i class="ph ph-warehouse text-indigo-600"></i> Storage Room</h2>
@@ -175,30 +204,33 @@
                 <nav id="shelfTabs" class="flex gap-2 overflow-x-auto pb-1"></nav>
                 <div class="relative w-full sm:w-80">
                     <i class="ph ph-magnifying-glass absolute left-3.5 top-3 text-slate-400 text-lg z-10"></i>
-                    <input type="text" id="shelfSearchInput" oninput="triggerShelfSearch(this.value)" placeholder="Find item on shelves..." class="w-full pl-10 pr-8 py-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm">
-                    <button id="clearShelfSearchBtn" onclick="clearShelfSearch()" class="hidden absolute right-3 top-2.5 text-slate-400 hover:text-slate-600 z-10"><i class="ph ph-x-circle-fill text-lg"></i></button>
+                    <input type="text" id="shelfSearchInput" data-action="triggerShelfSearch" data-param="self" aria-label="Search shelves and items" placeholder="Find item on shelves..." class="w-full pl-10 pr-8 py-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm">
+                    <button id="clearShelfSearchBtn" data-action="clearShelfSearch" class="hidden absolute right-3 top-2.5 text-slate-400 hover:text-slate-600 z-10"><i class="ph ph-x-circle-fill text-lg"></i></button>
                 </div>
+                <button data-action="exportInventoryCSV" class="px-4 py-2 rounded-xl text-sm font-semibold bg-white border border-slate-300 hover:bg-slate-50 btn-hover flex items-center gap-2 shadow-sm">
+                    <i class="ph ph-download-simple"></i> Export Stock CSV
+                </button>
             </div>
 
             <div id="shelfContainer" class="space-y-8"></div>
         </section>
 
-        <section id="panel-audit" class="view-panel hidden">
+        <section id="panel-audit" class="view-panel hidden" role="tabpanel" aria-labelledby="tab-audit">
             <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-6 gap-3">
                 <div>
                     <h2 class="text-lg font-bold flex items-center gap-2">Activity Log</h2>
                     <p class="text-xs text-slate-500 mt-0.5">Every stock change, fulfillment, and handover</p>
                 </div>
-                <button onclick="exportAuditCSV()" class="px-4 py-2 rounded-xl text-sm font-semibold bg-white border border-slate-300 hover:bg-slate-50 btn-hover flex items-center gap-2 shadow-sm">
+                <button data-action="exportAuditCSV" class="px-4 py-2 rounded-xl text-sm font-semibold bg-white border border-slate-300 hover:bg-slate-50 btn-hover flex items-center gap-2 shadow-sm">
                     <i class="ph ph-download-simple"></i> Export CSV
                 </button>
             </div>
             <div class="flex flex-wrap gap-3 mb-6">
                 <div class="relative flex-1 min-w-[200px]">
                     <i class="ph ph-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"></i>
-                    <input type="text" id="auditSearch" class="w-full pl-10 pr-4 py-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500 outline-none" placeholder="Search items or notes..." oninput="renderAuditTable()">
+                    <input type="text" id="auditSearch" aria-label="Search activity log" class="w-full pl-10 pr-4 py-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500 outline-none" placeholder="Search items or notes..." data-action="renderAuditTable" data-param="self">
                 </div>
-                <select id="auditType" class="px-4 py-2.5 bg-white border border-slate-300 rounded-xl text-sm font-semibold outline-none cursor-pointer" onchange="renderAuditTable()">
+                <select id="auditType" aria-label="Filter by activity type" class="px-4 py-2.5 bg-white border border-slate-300 rounded-xl text-sm font-semibold outline-none cursor-pointer" onchange="renderAuditTable()">
                     <option value="All">All Activity</option>
                     <option value="Fulfilled">Fulfilled</option>
                     <option value="Completed">Completed</option>
@@ -210,17 +242,17 @@
                 </select>
             </div>
             <div class="bg-white border border-slate-300 rounded-2xl overflow-hidden shadow-md">
-                <div class="max-h-[600px] overflow-y-auto scrollbar-thin">
-                    <table class="w-full text-left">
+                <div class="max-h-[600px] overflow-y-auto overflow-x-auto scrollbar-thin">
+                    <table class="w-full min-w-[760px] text-left">
                         <thead class="bg-slate-100 border-b border-slate-200 sticky top-0 z-10">
                             <tr>
-                                <th class="px-6 py-3 text-xs font-bold text-slate-600 uppercase tracking-wider">When</th>
-                                <th class="px-6 py-3 text-xs font-bold text-slate-600 uppercase tracking-wider">Type</th>
-                                <th class="px-6 py-3 text-xs font-bold text-slate-600 uppercase tracking-wider">Item</th>
-                                <th class="px-6 py-3 text-xs font-bold text-slate-600 uppercase tracking-wider">Qty</th>
-                                <th class="px-6 py-3 text-xs font-bold text-slate-600 uppercase tracking-wider">Stock</th>
-                                <th class="px-6 py-3 text-xs font-bold text-slate-600 uppercase tracking-wider">By</th>
-                                <th class="px-6 py-3 text-xs font-bold text-slate-600 uppercase tracking-wider">Notes</th>
+                                <th scope="col" class="px-6 py-3 text-xs font-bold text-slate-600 uppercase tracking-wider">When</th>
+                                <th scope="col" class="px-6 py-3 text-xs font-bold text-slate-600 uppercase tracking-wider">Type</th>
+                                <th scope="col" class="px-6 py-3 text-xs font-bold text-slate-600 uppercase tracking-wider">Item</th>
+                                <th scope="col" class="px-6 py-3 text-xs font-bold text-slate-600 uppercase tracking-wider">Qty</th>
+                                <th scope="col" class="px-6 py-3 text-xs font-bold text-slate-600 uppercase tracking-wider">Stock</th>
+                                <th scope="col" class="px-6 py-3 text-xs font-bold text-slate-600 uppercase tracking-wider">By</th>
+                                <th scope="col" class="px-6 py-3 text-xs font-bold text-slate-600 uppercase tracking-wider">Notes</th>
                             </tr>
                         </thead>
                         <tbody id="auditBody" class="divide-y divide-slate-100"></tbody>
@@ -232,11 +264,11 @@
 </div>
 
 <!-- MODALS -->
-<div id="fulfillModal" class="fixed inset-0 z-50 hidden items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm">
+<div id="fulfillModal" data-modal role="dialog" aria-modal="true" aria-labelledby="fulfillModalTitle" class="fixed inset-0 z-50 hidden items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm">
     <div class="bg-white rounded-2xl shadow-2xl w-full max-w-md modal-enter border border-slate-200">
         <div class="px-6 py-4 border-b border-slate-100 flex items-center gap-3">
             <div class="w-8 h-8 rounded-full bg-emerald-100 flex items-center justify-center text-emerald-600"><i class="ph ph-check-circle text-xl"></i></div>
-            <div><h2 class="text-lg font-bold">Fulfill from Stock</h2><p class="text-sm text-slate-500" id="fulfillItemDetails"></p></div>
+            <div><h2 id="fulfillModalTitle" class="text-lg font-bold">Fulfill from Stock</h2><p class="text-sm text-slate-500" id="fulfillItemDetails"></p></div>
         </div>
         <div class="p-6">
             <div class="flex justify-between items-center p-3 bg-slate-50 rounded-xl mb-6 border border-slate-200">
@@ -250,30 +282,30 @@
             <p id="fulfillError" class="hidden mt-3 text-sm font-semibold text-rose-600 bg-rose-50 p-3 rounded-xl border border-rose-200"><i class="ph ph-warning-circle"></i> <span></span></p>
         </div>
         <div class="px-6 py-4 bg-slate-50 border-t border-slate-100 flex justify-end gap-3 rounded-b-2xl">
-            <button class="px-4 py-2.5 rounded-xl text-sm font-semibold bg-white border border-slate-300 hover:bg-slate-50" onclick="closeModal('fulfillModal')">Cancel</button>
-            <button class="px-4 py-2.5 rounded-xl text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 btn-hover" onclick="confirmFulfill()">Confirm</button>
+            <button class="px-4 py-2.5 rounded-xl text-sm font-semibold bg-white border border-slate-300 hover:bg-slate-50" data-action="closeModal" data-param="fulfillModal">Cancel</button>
+            <button class="px-4 py-2.5 rounded-xl text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 btn-hover" data-action="confirmFulfill">Confirm</button>
         </div>
     </div>
 </div>
 
-<div id="inviteModal" class="fixed inset-0 z-50 hidden items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm">
+<div id="inviteModal" data-modal role="dialog" aria-modal="true" aria-labelledby="inviteModalTitle" class="fixed inset-0 z-50 hidden items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm">
     <div class="bg-white rounded-2xl shadow-2xl w-full max-w-md modal-enter border border-slate-200">
         <div class="px-6 py-4 border-b border-slate-100 flex items-center gap-3">
             <div class="w-8 h-8 rounded-full bg-indigo-100 flex items-center justify-center text-indigo-600"><i class="ph ph-paper-plane-tilt text-xl"></i></div>
-            <div><h2 class="text-lg font-bold">Invite Staff to Submit</h2><p class="text-sm text-slate-500">Sends Survey123 intake link</p></div>
+            <div><h2 id="inviteModalTitle" class="text-lg font-bold">Invite Staff to Submit</h2><p class="text-sm text-slate-500">Sends Survey123 intake link</p></div>
         </div>
         <div class="p-6 space-y-4">
             <div><label class="block text-sm font-semibold mb-1">Staff Name</label><input type="text" id="inviteName" class="w-full px-4 py-2.5 border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none" placeholder="e.g. Maya Lin"></div>
             <div><label class="block text-sm font-semibold mb-1">Email</label><input type="email" id="inviteEmail" class="w-full px-4 py-2.5 border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none" placeholder="e.g. maya@frontenac.com"></div>
         </div>
         <div class="px-6 py-4 bg-slate-50 border-t border-slate-100 flex justify-end gap-3 rounded-b-2xl">
-            <button class="px-4 py-2.5 rounded-xl text-sm font-semibold bg-white border border-slate-300 hover:bg-slate-50" onclick="closeModal('inviteModal')">Cancel</button>
-            <button class="px-4 py-2.5 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 btn-hover" onclick="sendInvite()">Send Invite</button>
+            <button class="px-4 py-2.5 rounded-xl text-sm font-semibold bg-white border border-slate-300 hover:bg-slate-50" data-action="closeModal" data-param="inviteModal">Cancel</button>
+            <button class="px-4 py-2.5 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 btn-hover" data-action="sendInvite">Send Invite</button>
         </div>
     </div>
 </div>
 
-<div id="binDetailModal" class="fixed inset-0 z-50 hidden items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm">
+<div id="binDetailModal" data-modal role="dialog" aria-modal="true" aria-labelledby="binModalTitle" class="fixed inset-0 z-50 hidden items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm">
     <div class="bg-white rounded-2xl shadow-2xl max-w-md w-full max-h-[85vh] flex flex-col overflow-hidden modal-enter">
         <div class="p-6 border-b border-slate-200 bg-slate-50">
             <div class="flex items-start justify-between">
@@ -281,7 +313,7 @@
                     <div id="binModalIcon" class="w-12 h-12 bg-white border border-slate-300 rounded-xl flex items-center justify-center shadow-sm"></div>
                     <div><h2 id="binModalTitle" class="text-lg font-bold"></h2><p id="binModalSubtitle" class="text-xs text-slate-500 mt-0.5"></p></div>
                 </div>
-                <button onclick="closeModal('binDetailModal')" class="w-8 h-8 rounded-lg bg-slate-100 hover:bg-slate-200 flex items-center justify-center"><i class="ph ph-x text-slate-600"></i></button>
+                <button data-action="closeModal" data-param="binDetailModal" class="w-8 h-8 rounded-lg bg-slate-100 hover:bg-slate-200 flex items-center justify-center"><i class="ph ph-x text-slate-600"></i></button>
             </div>
             <div class="mt-4 flex items-center justify-between bg-white px-4 py-2 rounded-lg border border-slate-200">
                 <span class="text-xs font-bold text-slate-500 uppercase tracking-wider">Bin Total</span>
@@ -296,11 +328,11 @@
     </div>
 </div>
 
-<div id="adjustModal" class="fixed inset-0 z-50 hidden items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm">
+<div id="adjustModal" data-modal role="dialog" aria-modal="true" aria-labelledby="adjustModalTitle" class="fixed inset-0 z-50 hidden items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm">
     <div class="bg-white rounded-2xl shadow-2xl w-full max-w-md modal-enter border border-slate-200">
         <div class="px-6 py-4 border-b border-slate-100 flex items-center gap-3">
             <div class="w-8 h-8 rounded-full bg-slate-200 flex items-center justify-center text-slate-700"><i class="ph ph-wrench text-xl"></i></div>
-            <div><h2 class="text-lg font-bold">Adjust Stock</h2><p class="text-sm text-slate-500" id="adjustItemDetails"></p></div>
+            <div><h2 id="adjustModalTitle" class="text-lg font-bold">Adjust Stock</h2><p class="text-sm text-slate-500" id="adjustItemDetails"></p></div>
         </div>
         <div class="p-6 space-y-4">
             <div class="p-3 bg-slate-100 border border-slate-200 rounded-xl text-sm flex justify-between items-center">
@@ -309,7 +341,7 @@
             </div>
             <div>
                 <label class="block text-sm font-semibold mb-1">Type</label>
-                <select id="adjustType" class="w-full px-4 py-2.5 border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none cursor-pointer">
+                <select id="adjustType" aria-label="Adjustment type" class="w-full px-4 py-2.5 border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none cursor-pointer">
                     <option value="add">Add to Stock (Shipment / Found)</option>
                     <option value="remove">Remove from Stock (Damaged / Lost)</option>
                 </select>
@@ -318,22 +350,22 @@
             <div><label class="block text-sm font-semibold mb-1">Reason / Notes</label><textarea id="adjustNotes" rows="2" class="w-full px-4 py-2.5 text-sm border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none resize-none" placeholder="e.g. Received 5 hats from Bravo Marine PO#4492"></textarea></div>
         </div>
         <div class="px-6 py-4 bg-slate-50 border-t border-slate-100 flex justify-end gap-3 rounded-b-2xl">
-            <button class="px-4 py-2.5 rounded-xl text-sm font-semibold bg-white border border-slate-300 hover:bg-slate-50" onclick="closeModal('adjustModal')">Cancel</button>
-            <button class="px-4 py-2.5 rounded-xl text-sm font-semibold bg-slate-800 text-white hover:bg-slate-900 btn-hover" onclick="confirmAdjust()">Confirm</button>
+            <button class="px-4 py-2.5 rounded-xl text-sm font-semibold bg-white border border-slate-300 hover:bg-slate-50" data-action="closeModal" data-param="adjustModal">Cancel</button>
+            <button class="px-4 py-2.5 rounded-xl text-sm font-semibold bg-slate-800 text-white hover:bg-slate-900 btn-hover" data-action="confirmAdjust">Confirm</button>
         </div>
     </div>
 </div>
 
-<div id="addItemModal" class="fixed inset-0 z-50 hidden items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm">
-    <div class="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto modal-enter border border-slate-200">
-        <div class="px-6 py-4 border-b border-slate-100 flex items-center gap-3">
+<div id="addItemModal" data-modal role="dialog" aria-modal="true" aria-labelledby="addItemModalTitle" class="fixed inset-0 z-50 hidden items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm">
+    <div class="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] flex flex-col modal-enter border border-slate-200">
+        <div class="px-6 py-4 border-b border-slate-100 flex items-center gap-3 shrink-0">
             <div class="w-8 h-8 rounded-full bg-indigo-100 flex items-center justify-center text-indigo-600"><i class="ph ph-plus text-xl"></i></div>
             <div>
-                <h2 class="text-lg font-bold">Add New Inventory Item</h2>
+                <h2 id="addItemModalTitle" class="text-lg font-bold">Add New Inventory Item</h2>
                 <p class="text-sm text-slate-500" id="addBinLocation"></p>
             </div>
         </div>
-        <div class="p-6 space-y-4">
+        <div class="p-6 space-y-4 overflow-y-auto flex-1 scrollbar-thin">
             <!-- Copy from existing section -->
             <div id="copyFromSection" class="hidden p-4 bg-blue-50 border border-blue-200 rounded-xl">
                 <label class="block text-sm font-semibold mb-2 text-blue-900">
@@ -394,11 +426,13 @@
             </div>
         </div>
         <div class="px-6 py-4 bg-slate-50 border-t border-slate-100 flex justify-end gap-3 rounded-b-2xl">
-            <button class="px-4 py-2.5 rounded-xl text-sm font-semibold bg-white border border-slate-300 hover:bg-slate-50" onclick="closeModal('addItemModal')">Cancel</button>
-            <button class="px-4 py-2.5 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 btn-hover" onclick="confirmAddItem()">Create Item</button>
+            <button class="px-4 py-2.5 rounded-xl text-sm font-semibold bg-white border border-slate-300 hover:bg-slate-50" data-action="closeModal" data-param="addItemModal">Cancel</button>
+            <button class="px-4 py-2.5 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 btn-hover" data-action="confirmAddItem">Create Item</button>
         </div>
     </div>
 </div>
+
+<div id="toastHost" class="fixed z-[200] bottom-4 left-4 right-4 sm:left-auto flex flex-col gap-2 items-stretch sm:items-end pointer-events-none" aria-live="polite" aria-atomic="false"></div>
 
 <script type="module" src="script.js"></script>
 
