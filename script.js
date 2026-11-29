@@ -1,14 +1,14 @@
 /* ================================================================
    FRONTENAC MARINE GEAR HUB - CHANGELOG
    ================================================================
-   VERSION: 3.0.1
+   VERSION: 4.0.0
 
    CHANGELOG:
    ----------------------------------------------------------------
-
-  v3.0.1 - Critical Bug Fixes
-  v3.0.0 - Production Readiness Overhaul
-  v2.2.0 - Reliability & Data Integrity
+   v4.0.0 - Major Refractoring and Improvements
+   v3.0.1 - Critical Bug Fixes
+   v3.0.0 - Production Readiness Overhaul
+   v2.2.0 - Reliability & Data Integrity
    v2.1.0 - Inventory Creation Enhancements
    v2.0.0 - Architecture Rewrite
    v1.3.0 - OAuth Integration
@@ -23,19 +23,38 @@
    import IdentityManager from "https://js.arcgis.com/5.1/@arcgis/core/identity/IdentityManager.js";
    import OAuthInfo from "https://js.arcgis.com/5.1/@arcgis/core/identity/OAuthInfo.js";
    
-   const itemDictionary = [
+   // APPEND-ONLY. Each key's array position is the number stored in
+   // gearLog.gearState (e.g. {"0":2} means workPant x2). Never insert, remove,
+   // or reorder entries: doing so silently re-maps every existing record.
+   const itemDictionary = Object.freeze([
        'workPant', 'ventPant', 'shorts', 'hiVisSS', 'hiVisLS',
        'meshSS', 'hoodie', 'zipJkt', 'rainJkt', 'rainPnt',
        'winJkt', 'winPnt', 'tilley', 'cap', 'toque'
-   ];
+   ]);
+   const itemIndexByKey = new Map(itemDictionary.map((key, i) => [key, i]));
+   if (itemIndexByKey.size !== itemDictionary.length) {
+       console.error('[Hub] itemDictionary has duplicate keys; gearState decoding is ambiguous.');
+   }
    
    const OAUTH_CONFIG = {
-       clientId: "buEMr51pRqLi8SZB",  // PASTE YOUR CLIENT ID
+       clientId: "buEMr51pRqLi8SZB",
        portalUrl: "https://www.arcgis.com"
    };
    
+   // Retry / timeout tuning for AGOL requests. Every write waits for a valid
+   // token before hitting the server; 498/499 (session expired) forces a fresh
+   // checkSignInStatus pass before retrying. Transient network / 5xx failures
+   // back off exponentially instead of failing the whole load.
+   const REQUEST_TIMEOUT_MS = 20000;
+   const REQUEST_MAX_RETRIES = 3;
+   const SURVEY_WINDOW_DAYS = 365;
+   
    let appInitialized = false;
    let isFirstLoad = true;
+   let cachedToken = null;
+   let authSessionExpired = false;
+   let initInFlight = false;
+   let needsDataReload = false;
    
    // ================================================================
    // AGOL CLIENT - Data access layer
@@ -48,61 +67,106 @@
        },
       
        async getToken() {
+           // Serve cached token if still valid (IdentityManager handles refresh).
+           // We only call checkSignInStatus once per session unless a 498/499 forces us back.
+           if (cachedToken && !authSessionExpired) return cachedToken;
            try {
                const credential = await IdentityManager.checkSignInStatus(oauthInfo.portalUrl + "/sharing");
-               return credential.token;
+               cachedToken = credential.token;
+               authSessionExpired = false;
+               return cachedToken;
            } catch (e) {
                console.error("Token retrieval failed:", e);
+               authSessionExpired = true;
+               cachedToken = null;
                return null;
            }
        },
+
+       invalidateToken() {
+           cachedToken = null;
+           authSessionExpired = true;
+       },
    
        async _request(url, options = {}) {
-           try {
-               const token = await this.getToken();
-               if (!token) {
-                   return { success: false, error: 'Session expired', code: 499, data: null };
+           let attempt = 0;
+           let lastResult = null;
+
+           while (attempt < REQUEST_MAX_RETRIES) {
+               attempt++;
+               lastResult = await this._requestInternal(url, options);
+               if (lastResult.success) return lastResult;
+
+               if (lastResult.code === 498 || lastResult.code === 499) {
+                   this.invalidateToken();
+                   if (attempt >= REQUEST_MAX_RETRIES) return lastResult;
+                   continue;
                }
-               
-               // For all requests, use POST with token in body
-               if (!options.method) {
-                   options.method = 'POST';
-                   options.headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
-                   // Convert query params to body
-                   const urlObj = new URL(url);
-                   const params = new URLSearchParams(urlObj.search);
-                   params.append('token', token);
-                   options.body = params.toString();
-                   url = urlObj.origin + urlObj.pathname;
-               } else {
-                   const separator = options.body.includes('token=') ? '&' : '&';
-                   options.body += `${separator}token=${token}`;
-               }
-               
-               const res = await fetch(url, options);
-               
-               if (!res.ok) {
-                   if (res.status === 401 || res.status === 403 || res.status === 498 || res.status === 499) {
-                       return { success: false, error: 'Session expired', code: res.status, data: null };
-                   }
-                   return { success: false, error: `Server error (${res.status})`, code: res.status, data: null };
-               }
-               
-               const data = await res.json();
-               if (data.error) {
-                   const code = data.error.code;
-                   const msg = data.error.message || 'AGOL request failed';
-                   if (code === 498 || code === 499) {
-                       return { success: false, error: 'Session expired', code, data: null };
-                   }
-                   return { success: false, error: msg, code, data: null };
-               }
-               return { success: true, error: null, code: 200, data };
-           } catch (err) {
-               console.error('Request failed:', err);
-               return { success: false, error: 'Network error', code: 0, data: null };
+
+               const transient = lastResult.code === 0 ||
+                 lastResult.code === 429 ||
+                 (lastResult.code >= 500 && lastResult.code < 600);
+               if (!transient || attempt >= REQUEST_MAX_RETRIES) return lastResult;
+
+               await new Promise(resolve => setTimeout(resolve, 500 * Math.pow(2, attempt - 1)));
            }
-       },
+           return lastResult;
+        },
+
+        async _requestInternal(url, options = {}) {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+            try {
+                const token = await this.getToken();
+                if (!token) {
+                    return { success: false, error: 'Session expired', code: 499, data: null };
+                }
+
+                const init = { ...options };
+                if (!init.method) {
+                    init.method = 'POST';
+                    init.headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
+                    const urlObj = new URL(url);
+                    const params = new URLSearchParams(urlObj.search);
+                    params.append('token', token);
+                    init.body = params.toString();
+                    url = urlObj.origin + urlObj.pathname;
+                } else {
+                    const separator = init.body && init.body.includes('token=') ? '&' : '&';
+                    init.body = `${init.body || ''}${separator}token=${token}`;
+                }
+
+                const res = await fetch(url, { ...init, signal: controller.signal });
+                clearTimeout(timer);
+
+                if (!res.ok) {
+                    const code = res.status;
+                    if (code === 401 || code === 403 || code === 498 || code === 499) {
+                        return { success: false, error: 'Session expired', code, data: null };
+                    }
+                    return { success: false, error: `Server error (${code})`, code, data: null };
+                }
+
+                const data = await res.json();
+                if (data.error) {
+                    const code = data.error.code;
+                    const msg = data.error.message || 'AGOL request failed';
+                    if (code === 498 || code === 499) {
+                        return { success: false, error: 'Session expired', code, data: null };
+                    }
+                    return { success: false, error: msg, code, data: null };
+                }
+                return { success: true, error: null, code: 200, data };
+            } catch (err) {
+                clearTimeout(timer);
+                if (err instanceof DOMException && err.name === 'AbortError') {
+                    return { success: false, error: `Request timed out after ${REQUEST_TIMEOUT_MS / 1000}s`, code: 0, data: null };
+                }
+                console.error('Request failed:', err);
+                return { success: false, error: 'Network error', code: 0, data: null };
+            }
+        },
    
        async querySurvey() {
            // Fetch all surveys with pagination
@@ -112,7 +176,8 @@
            let hasMore = true;
            
            while (hasMore) {
-               const url = `${this.config.surveyUrl}/query?where=1=1&outFields=*&orderByFields=reqDate DESC&resultOffset=${offset}&resultRecordCount=${pageSize}&f=json`;
+            const fromMs = Date.now() - SURVEY_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+            const url = `${this.config.surveyUrl}/query?where=reqDate >= ${fromMs}&where=1=1&outFields=*&returnGeometry=false&orderByFields=reqDate DESC&resultOffset=${offset}&resultRecordCount=${pageSize}&f=json`;
                const result = await this._request(url);
                if (!result.success) return result;
                
@@ -146,7 +211,7 @@
            let hasMore = true;
            
            while (hasMore) {
-               const url = `${this.config.gearLogUrl}/query?where=1=1&outFields=*&resultOffset=${offset}&resultRecordCount=${pageSize}&f=json`;
+               const url = `${this.config.gearLogUrl}/query?where=1=1&outFields=*&returnGeometry=false&resultOffset=${offset}&resultRecordCount=${pageSize}&f=json`;
                const result = await this._request(url);
                if (!result.success) return result;
                
@@ -178,7 +243,7 @@
            let hasMore = true;
            
            while (hasMore) {
-               const url = `${this.config.inventoryUrl}/query?where=1=1&outFields=*&resultOffset=${offset}&resultRecordCount=${pageSize}&f=json`;
+               const url = `${this.config.inventoryUrl}/query?where=1=1&outFields=*&returnGeometry=false&resultOffset=${offset}&resultRecordCount=${pageSize}&f=json`;
                const result = await this._request(url);
                if (!result.success) return result;
                
@@ -203,7 +268,10 @@
            return { 
                success: true, 
                error: null, 
-               data: allFeatures.filter(i => i.Active !== false && i.Active !== 'false' && i.Active !== 0)
+               // Active can arrive as true/false, 1/0, or "Yes"/"No" depending on
+               // how the field is typed in AGOL. Treat only explicit false-ish
+               // values as inactive so a missing value never hides a row.
+               data: allFeatures.filter(i => !isInactive(i.Active))
            };
        },
    
@@ -343,6 +411,8 @@
    let inventoryData = [];
    let inventoryIndex = new Map(); // String(OBJECTID) -> inventory item
    let binsByItem = new Map(); // Bin ID -> [items]
+   let inventoryByExactKey = new Map(); // name|style|size1|size2 -> [items]
+   let inventoryByName = new Map(); // normalized ItemName -> [items]
    let requestList = [];
    let gearLogMap = new Map();
    let expandedRequests = new Set();
@@ -353,6 +423,7 @@
    let currentShelf = 'shelfA';
    const binMap = {};
    const inFlightAdjustments = new Set();
+   let adjustInFlight = false;
    
    // ================================================================
    // SHELF LAYOUT
@@ -458,12 +529,54 @@
        div.textContent = String(str);
        return div.innerHTML;
    }
+
+   function showToast(message, type = 'info', duration = 4000) {
+       const host = document.getElementById('toastHost');
+       if (!host) return;
+       const variants = {
+           success: { icon: 'ph-check-circle', cls: 'bg-emerald-50 border-emerald-200 text-emerald-800' },
+           error: { icon: 'ph-warning-circle', cls: 'bg-rose-50 border-rose-200 text-rose-800' },
+           warn: { icon: 'ph-warning', cls: 'bg-amber-50 border-amber-200 text-amber-900' },
+           info: { icon: 'ph-info', cls: 'bg-white border-slate-200 text-slate-700' }
+       };
+       const v = variants[type] || variants.info;
+
+       const el = document.createElement('div');
+       el.className = `pointer-events-auto flex items-start gap-3 px-4 py-3 rounded-xl border shadow-lg text-sm font-semibold max-w-sm toast-in ${v.cls}`;
+       el.innerHTML = `<i class="ph ${v.icon} text-lg mt-0.5 shrink-0"></i><span class="flex-1"></span><button type="button" aria-label="Dismiss notification" class="shrink-0 opacity-60 hover:opacity-100"><i class="ph ph-x"></i></button>`;
+       el.querySelector('span').textContent = message;
+
+       let removed = false;
+       const remove = () => {
+           if (removed) return;
+           removed = true;
+           el.classList.add('toast-out');
+           el.addEventListener('animationend', () => el.remove(), { once: true });
+           setTimeout(() => el.remove(), 300);
+       };
+
+       el.querySelector('button').addEventListener('click', remove);
+       host.appendChild(el);
+       setTimeout(remove, duration);
+   }
+
+   function showLoading(show) {
+       const el = document.getElementById('appLoading');
+       if (!el) return;
+       el.classList.toggle('hidden', !show);
+       el.classList.toggle('flex', show);
+   }
    
    function encodeFulfillLog(obj) {
        const compact = {};
        Object.entries(obj).forEach(([key, value]) => {
-           const idx = itemDictionary.indexOf(key);
-           if (idx !== -1 && value > 0) compact[idx] = value;
+           const idx = itemIndexByKey.get(key);
+           const qty = Number(value);
+           if (idx === undefined) {
+               console.warn(`[Hub] encodeFulfillLog: "${key}" is not in itemDictionary; value dropped.`);
+               return;
+           }
+           if (Number.isFinite(qty) && qty > 0) compact[idx] = qty;
        });
        return JSON.stringify(compact);
    }
@@ -472,10 +585,20 @@
        if (!str) return {};
        try {
            const compact = JSON.parse(str);
+           if (!compact || typeof compact !== 'object' || Array.isArray(compact)) {
+               console.warn('[Hub] decodeFulfillLog: gearState is not an object; ignoring.');
+               return {};
+           }
            const expanded = {};
            Object.entries(compact).forEach(([idx, value]) => {
-               const key = itemDictionary[parseInt(idx)];
-               if (key) expanded[key] = value;
+               const position = Number(idx);
+               const key = Number.isInteger(position) ? itemDictionary[position] : undefined;
+               const qty = Number(value);
+               if (!key) {
+                   console.warn(`[Hub] decodeFulfillLog: unknown item index "${idx}"; skipped.`);
+                   return;
+               }
+               if (Number.isFinite(qty) && qty > 0) expanded[key] = qty;
            });
            return expanded;
        } catch (e) {
@@ -488,33 +611,51 @@
        if (items.length === 0) return 'Empty';
        let any = false, all = true;
        items.forEach(item => {
-           const done = log[item.itemKey] || 0;
+           const done = Number(log[item.itemKey]) || 0;
            if (done > 0) any = true;
            if (done < item.qtyRequested) all = false;
        });
        return all ? 'Complete' : (any ? 'Partial' : 'New');
    }
    
-   function buildFulfillLog(req) {
-       const log = {};
-       req.items.forEach(item => {
-           if (item.qtyFulfilled > 0) log[item.itemKey] = item.qtyFulfilled;
-       });
-       return log;
+   function isInactive(value) {
+       if (value === undefined || value === null || value === '') return false;
+       if (typeof value === 'boolean') return !value;
+       const s = String(value).trim().toLowerCase();
+       return s === '0' || s === 'false' || s === 'no' || s === 'n';
+   }
+   
+   function normalizeField(value) {
+       return String(value ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+   }
+   
+   function normalizeSize2(value) {
+       const s = normalizeField(value);
+       return (s === '' || s === 'n/a' || s === 'na') ? '' : s;
+   }
+   
+   function inventoryMatchKey(name, style, size1, size2) {
+       return [normalizeField(name), normalizeField(style), normalizeField(size1), normalizeSize2(size2)].join('|');
+   }
+   
+   function addToIndex(map, key, item) {
+       if (!map.has(key)) map.set(key, []);
+       map.get(key).push(item);
    }
    
    function rebuildInventoryIndex() {
        inventoryIndex.clear();
        binsByItem.clear();
+       inventoryByExactKey.clear();
+       inventoryByName.clear();
        
        inventoryData.forEach(item => {
            inventoryIndex.set(String(item.OBJECTID), item);
            if (item.Bin) {
-               if (!binsByItem.has(item.Bin)) {
-                   binsByItem.set(item.Bin, []);
-               }
-               binsByItem.get(item.Bin).push(item);
+               addToIndex(binsByItem, item.Bin, item);
            }
+           addToIndex(inventoryByExactKey, inventoryMatchKey(item.ItemName, item.Style, item.Size1, item.Size2), item);
+           addToIndex(inventoryByName, normalizeField(item.ItemName), item);
        });
    }
    
@@ -597,30 +738,50 @@
        return val;
    }
    
+   // Returns the single inventory row for an item, deterministically.
+   // 1. exact name/style/size match (the normal case)
+   // 2. the legacy loose name match, but only across distinct inventory names
+   // If several rows still match, the lowest OBJECTID wins and a warning is
+   // logged — duplicates are a data-quality problem, not an app feature.
+   function lowestObjectId(items) {
+       return items.reduce((best, item) => {
+           if (!best) return item;
+           return (Number(item.OBJECTID) || 0) < (Number(best.OBJECTID) || 0) ? item : best;
+       }, null);
+   }
+   
+   function reportAmbiguousMatch(label, matches) {
+       console.warn(`[Hub] ${matches.length} inventory rows match "${label}". Using OBJECTID ${lowestObjectId(matches).OBJECTID}. Remove the duplicate rows to silence this.`);
+   }
+   
    function findInventoryItem(itemName, style, size1, size2) {
-       const searchName = String(itemName || '').trim().toLowerCase();
-       const searchStyle = String(style || '').trim().toLowerCase();
-       const searchSize1 = String(size1 || '').trim().toLowerCase();
-       const searchSize2 = String(size2 || '').trim().toLowerCase();
+       const label = `${itemName} / ${style} / ${formatSize(size1, size2)}`;
+       const exact = inventoryByExactKey.get(inventoryMatchKey(itemName, style, size1, size2));
+       if (exact && exact.length) {
+           if (exact.length > 1) reportAmbiguousMatch(label, exact);
+           return lowestObjectId(exact);
+       }
        
-       return inventoryData.find(i => {
-           const invName = String(i.ItemName || '').trim().toLowerCase();
-           const invStyle = String(i.Style || '').trim().toLowerCase();
-           const invSize1 = String(i.Size1 || '').trim().toLowerCase();
-           const invSize2 = String(i.Size2 || '').trim().toLowerCase();
-           
+       const searchName = normalizeField(itemName);
+       const styleKey = normalizeField(style);
+       const size1Key = normalizeField(size1);
+       const size2Key = normalizeSize2(size2);
+       const candidates = [];
+       
+       inventoryByName.forEach((items, invName) => {
            // Partial matching for name (e.g., "Work Pants" matches "Regular Work Pants")
-           const nameMatch = invName.includes(searchName) || searchName.includes(invName);
-           const styleMatch = invStyle === searchStyle;
-           const size1Match = invSize1 === searchSize1;
-           
-           // Symmetric Size2 matching
-           const size2Match = (searchSize2 && searchSize2 !== 'n/a') 
-               ? invSize2 === searchSize2 
-               : (invSize2 === '' || invSize2 === 'n/a');
-           
-           return nameMatch && styleMatch && size1Match && size2Match;
+           if (!(invName.includes(searchName) || searchName.includes(invName))) return;
+           items.forEach(item => {
+               if (normalizeField(item.Style) !== styleKey) return;
+               if (normalizeField(item.Size1) !== size1Key) return;
+               if (normalizeSize2(item.Size2) !== size2Key) return;
+               candidates.push(item);
+           });
        });
+       
+       if (candidates.length === 0) return undefined;
+       if (candidates.length > 1) reportAmbiguousMatch(label, candidates);
+       return lowestObjectId(candidates);
    }
    
    function getItemLocation(inv) {
@@ -656,8 +817,8 @@
        let hasEmpty = false;
        
        items.forEach(item => {
-           const stock = item.Stock ?? 0;
-           const reorder = item.Reorder ?? 5;
+           const stock = Number(item.Stock ?? 0);
+           const reorder = Number(item.Reorder ?? 5);
            total += stock;
            if (stock === 0) hasEmpty = true;
            if (stock <= reorder) hasLow = true;
@@ -688,6 +849,12 @@
        }
        
        currentContext = null;
+       updateScrollLock();
+   }
+
+   function updateScrollLock() {
+       const open = Array.from(document.querySelectorAll('[data-modal]')).some(m => !m.classList.contains('hidden'));
+       document.body.classList.toggle('overflow-hidden', open);
    }
    
    function openModal(id) {
@@ -698,8 +865,30 @@
        modal.classList.remove('hidden');
        modal.classList.add('flex');
        
+       if (!modal._backdropHandler) {
+           modal._backdropHandler = (e) => { if (e.target === modal) closeModal(id); };
+           modal.addEventListener('mousedown', modal._backdropHandler);
+
+           modal.addEventListener('keydown', (e) => {
+               if (e.key !== 'Tab') return;
+               const items = modal.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])');
+               if (!items.length) return;
+               const first = items[0];
+               const last = items[items.length - 1];
+               if (e.shiftKey && document.activeElement === first) {
+                   e.preventDefault();
+                   last.focus();
+               } else if (!e.shiftKey && document.activeElement === last) {
+                   e.preventDefault();
+                   first.focus();
+               }
+           });
+       }
+
+       updateScrollLock();
+
        setTimeout(() => {
-           const focusable = modal.querySelector('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+           const focusable = modal.querySelector('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])');
            if (focusable) focusable.focus();
        }, 100);
    }
@@ -760,11 +949,13 @@
            btn.classList.remove('bg-indigo-50', 'text-indigo-700', 'shadow-sm');
            btn.classList.add('text-slate-600', 'hover:text-slate-800', 'hover:bg-slate-50');
            btn.setAttribute('aria-selected', 'false');
+           btn.setAttribute('tabindex', '-1');
        });
        const active = document.getElementById(`tab-${tabId}`);
        active.classList.add('bg-indigo-50', 'text-indigo-700', 'shadow-sm');
        active.classList.remove('text-slate-600', 'hover:text-slate-800', 'hover:bg-slate-50');
        active.setAttribute('aria-selected', 'true');
+       active.setAttribute('tabindex', '0');
        if (tabId === 'audit') renderAuditTable();
        if (tabId === 'storage') renderShelf();
    }
@@ -781,51 +972,89 @@
    // ================================================================
    // INITIALIZATION
    // ================================================================
-   async function init() {
-       loadAuditLog();
-       try {
-           const [inventoryResult, surveyResult, gearLogResult] = await Promise.all([
-               AGOLClient.queryInventory(),
-               AGOLClient.querySurvey(),
-               AGOLClient.queryGearLog()
-           ]);
-   
-           const failures = [];
-           if (!inventoryResult.success) failures.push(`Inventory: ${inventoryResult.error}`);
-           if (!surveyResult.success) failures.push(`Surveys: ${surveyResult.error}`);
-           if (!gearLogResult.success) failures.push(`GearLog: ${gearLogResult.error}`);
-   
-           if (failures.length > 0) {
-               showDataError(failures);
-               return;
-           }
-   
-           inventoryData = inventoryResult.data;
-           rebuildInventoryIndex();
-   
-           gearLogMap = new Map();
-           gearLogResult.data.forEach(record => {
-               if (record.surveyId && !gearLogMap.has(record.surveyId)) {
-                   gearLogMap.set(record.surveyId, record);
-               }
-           });
-   
-           requestList = surveyResult.data.map(parseSurveyRecord);
-   
-           console.log(`[Hub] Inventory: ${inventoryData.length} | Surveys: ${requestList.length} | GearLog: ${gearLogMap.size}`);
-   
-           if (isFirstLoad) {
-               logTransaction("SystemInit", "System", 0, 0, 0, "System", `Loaded ${inventoryData.length} items, ${requestList.length} requests`);
-               isFirstLoad = false;
-           }
-   
-           renderAll();
-       } catch (err) {
-           console.error('Init failed:', err);
-           showDataError(['Unexpected error during data load.']);
-       }
-   }
-   
+    async function init() {
+        // Re-entrancy guard: if a load is already in flight, mark that another
+        // load is wanted. The in-flight load will re-run once it finishes.
+        if (initInFlight) {
+            needsDataReload = true;
+            return;
+        }
+        initInFlight = true;
+
+        loadAuditLog();
+        showLoading(true);
+
+        try {
+            const [inventoryResult, surveyResult, gearLogResult] = await Promise.all([
+                AGOLClient.queryInventory(),
+                AGOLClient.querySurvey(),
+                AGOLClient.queryGearLog()
+            ]);
+
+            // Track per-layer success so we can render partial data and show
+            // per-layer error chips instead of failing the whole screen.
+            const layerStatus = {
+                inventory: { ok: inventoryResult.success, error: inventoryResult.error },
+                survey:    { ok: surveyResult.success,    error: surveyResult.error    },
+                gearLog:   { ok: gearLogResult.success,   error: gearLogResult.error   }
+            };
+
+            // Partial render: populate whatever loaded.
+            if (layerStatus.inventory.ok) {
+                inventoryData = inventoryResult.data;
+                rebuildInventoryIndex();
+            }
+
+            if (layerStatus.survey.ok) {
+                requestList = surveyResult.data.map(parseSurveyRecord);
+            }
+
+            if (layerStatus.gearLog.ok) {
+                gearLogMap = new Map();
+                gearLogResult.data.forEach(record => {
+                    if (!record.surveyId) return;
+                    // GearLog can hold several rows per survey; always keep the
+                    // newest (highest lastUpdated) so fulfilment state is deterministic.
+                    const existing = gearLogMap.get(record.surveyId);
+                    const incomingTs = Number(record.lastUpdated) || 0;
+                    const currentTs = existing ? Number(existing.lastUpdated) || 0 : -1;
+                    if (incomingTs > currentTs) {
+                        gearLogMap.set(record.surveyId, record);
+                    }
+                });
+            }
+
+            const errorChips = [];
+            if (!layerStatus.inventory.ok) errorChips.push(`Inventory: ${layerStatus.inventory.error} (partial load)`);
+            if (!layerStatus.survey.ok)    errorChips.push(`Surveys: ${layerStatus.survey.error} (partial load)`);
+            if (!layerStatus.gearLog.ok)   errorChips.push(`GearLog: ${layerStatus.gearLog.error} (partial load)`);
+
+            if (errorChips.length > 0) {
+                showDataError(errorChips);
+            }
+
+            // Always render what we have (partial data is better than a blank screen).
+            renderAll();
+
+            console.log(`[Hub] Inventory: ${inventoryData.length} | Surveys: ${requestList.length} | GearLog: ${gearLogMap.size}`);
+
+            if (isFirstLoad) {
+                logTransaction("SystemInit", "System", 0, 0, 0, "System", `Loaded ${inventoryData.length} items, ${requestList.length} requests`);
+                isFirstLoad = false;
+            }
+        } catch (err) {
+            console.error('Init failed:', err);
+            showDataError(['Unexpected error during data load.']);
+        } finally {
+            initInFlight = false;
+            showLoading(false);
+            if (needsDataReload) {
+                needsDataReload = false;
+                // Deferred reload requested while the previous load was in flight.
+                init();
+            }
+        }
+    }
    function showDataError(errors) {
        const errorDiv = document.getElementById("dataErrorBanner");
        if (errorDiv) {
@@ -838,7 +1067,7 @@
                            <ul class="text-sm text-rose-700 space-y-1 mb-3">
                                ${errors.map(e => `<li>• ${escapeHtml(e)}</li>`).join('')}
                            </ul>
-                           <button onclick="retryLoad()" class="px-4 py-2 rounded-lg text-sm font-semibold bg-rose-600 text-white hover:bg-rose-700">
+                           <button data-action="retryLoad" class="px-4 py-2 rounded-lg text-sm font-semibold bg-rose-600 text-white hover:bg-rose-700">
                                <i class="ph ph-arrow-clockwise"></i> Retry
                            </button>
                        </div>
@@ -846,7 +1075,7 @@
                </div>`;
            errorDiv.classList.remove('hidden');
        } else {
-           alert('Failed to load data: ' + errors.join(', '));
+           showToast('Failed to load data: ' + errors.join(', '), 'error', 8000);
        }
    }
    
@@ -868,13 +1097,15 @@
    function sendInvite() {
        const name = document.getElementById("inviteName").value.trim();
        const email = document.getElementById("inviteEmail").value.trim();
-       if (!name || !email) return alert("Name and email required.");
+       if (!name || !email) { showToast('Name and email are required.', 'warn'); return; }
+       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showToast('Enter a valid email address.', 'warn'); return; }
        logTransaction("InviteSent", "Survey123 Invite", 0, 0, 0, getCurrentUserName(), `Sent to ${name} (${email})`);
        const subject = encodeURIComponent("Action Required: Uniform Request");
        const body = encodeURIComponent(`Hi ${name},\n\nPlease submit your requirements:\nhttps://survey123.arcgis.com/share/frontenac-uniforms`);
        window.location.href = `mailto:${email}?subject=${subject}&body=${body}`;
        closeModal('inviteModal');
        renderAuditTable();
+       showToast(`Opening your email app to invite ${name}.`, 'info');
    }
    
    function openFulfill(reqId, idx) {
@@ -887,17 +1118,19 @@
        currentContext = { reqId, idx, remaining, stock };
        document.getElementById("fulfillItemDetails").innerText = `${li.ItemName} (${li.Style}) | ${formatSize(li.Size1, li.Size2)}`;
        document.getElementById("fulfillStock").innerText = stock;
-       document.getElementById("fulfillQtyInput").value = Math.min(remaining, stock) || 1;
+       const suggested = Math.min(remaining, stock);
+       document.getElementById("fulfillQtyInput").value = suggested > 0 ? suggested : '';
        document.getElementById("fulfillNotes").value = "";
        document.getElementById("fulfillError").classList.add("hidden");
        openModal('fulfillModal');
    }
    
    async function confirmFulfill() {
+       if (!currentContext) return;
        const { reqId, idx, remaining, stock } = currentContext;
        const qty = parseInt(document.getElementById("fulfillQtyInput").value);
        const err = document.getElementById("fulfillError");
-       const confirmBtn = document.querySelector('#fulfillModal button[onclick="confirmFulfill()"]');
+       const confirmBtn = document.querySelector('#fulfillModal button[data-action="confirmFulfill"]');
    
        if (isNaN(qty) || qty <= 0) { err.querySelector('span').innerText = "Enter a valid quantity."; err.classList.remove('hidden'); return; }
        if (qty > remaining) { err.querySelector('span').innerText = `Only ${remaining} remaining to fulfill.`; err.classList.remove('hidden'); return; }
@@ -915,10 +1148,11 @@
        try {
            let inventorySuccess = true;
            let gearLogSuccess = true;
+           let inventoryWritten = false;
    
            // STEP 1: Write inventory to server FIRST
            if (inv) {
-               const newStock = (inv.Stock ?? 0) - qty;
+               const newStock = Number(inv.Stock ?? 0) - qty;
                inventorySuccess = await AGOLClient.updateInventory(inv.OBJECTID, {
                    Stock: newStock,
                    LastAct: `Fulfilled ${qty}x to ${req.staffName}${note ? ' - ' + note : ''}`
@@ -933,6 +1167,7 @@
                }
                
                inv.Stock = newStock;
+               inventoryWritten = true;
            }
    
            // STEP 2: Build updated fulfill log
@@ -1027,7 +1262,9 @@
            req.status = newStatus;
    
            logTransaction("Fulfilled", `${li.ItemName} (${li.Style}) ${formatSize(li.Size1, li.Size2)}`, -qty, inv ? (inv.Stock + qty) : 0, inv ? inv.Stock : 0, userName, note || `Handed to ${req.staffName}`);
-   
+
+           showToast(`Handed over ${qty} × ${li.ItemName} to ${req.staffName}.`, 'success');
+
            closeModal('fulfillModal');
            renderRequests();
            if (inv) renderShelf();
@@ -1035,6 +1272,17 @@
    
        } catch (error) {
            console.error('Fulfill error:', error);
+           // ROLLBACK on exception: restore stock if the inventory write already went through
+           if (inv && inventoryWritten) {
+               const rollbackStock = Number(inv.Stock) + qty;
+               const rollbackOk = await AGOLClient.updateInventory(inv.OBJECTID, {
+                   Stock: rollbackStock,
+                   LastAct: 'Rollback: fulfilment write failed - ' + (error?.message || 'unknown')
+               });
+               if (rollbackOk) {
+                   inv.Stock = rollbackStock;
+               }
+           }
            err.querySelector('span').innerText = "An unexpected error occurred. Please try again.";
            err.classList.remove('hidden');
        } finally {
@@ -1046,7 +1294,7 @@
    function toggleRequestCard(cardId) {
        const body = document.getElementById(`req-body-${cardId}`);
        const chev = document.getElementById(`req-chev-${cardId}`);
-       const button = body.closest('article').querySelector('button[onclick^="toggleRequestCard"]');
+       const button = body ? body.closest('article').querySelector('button[onclick^="toggleRequestCard"]') : null;
        if (!body) return;
        const willExpand = body.classList.contains('hidden');
        body.classList.toggle('hidden');
@@ -1077,7 +1325,9 @@
                : `<span class="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-100 text-slate-700 border border-slate-300 text-xs font-bold">${li.qtyFulfilled} / ${li.qtyRequested}</span>`;
            const btns = done
                ? `<span class="text-xs text-slate-400 font-semibold">Fulfilled</span>`
-               : `<button class="px-3 py-1.5 rounded-lg text-xs font-bold bg-white border-2 border-slate-300 hover:bg-emerald-50 hover:text-emerald-700 hover:border-emerald-300 btn-hover flex items-center gap-1" onclick="openFulfill('${req.requestId}', ${idx})"><i class="ph ph-hand-palm"></i> Fulfill</button>`;
+               : (!inv || Number(inv.Stock ?? 0) <= 0)
+                    ? `<button type="button" disabled title="${!inv ? 'No inventory record for this item. Add it in the Storage Room first.' : 'No stock on hand. Receive a shipment in the Storage Room.'}" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-100 text-slate-400 border-2 border-slate-200 cursor-not-allowed flex items-center gap-1"><i class="ph ph-prohibit"></i> ${!inv ? 'No record' : 'Out of stock'}</button>`
+                    : `<button data-action="openFulfill" data-req-id="${req.requestId}" data-idx="${idx}" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-white border-2 border-slate-300 hover:bg-emerald-50 hover:text-emerald-700 hover:border-emerald-300 btn-hover flex items-center gap-1"><i class="ph ph-hand-palm"></i> Fulfill</button>`;
    
            const noMatchWarning = !inv ? `<span class="text-rose-500 text-xs font-semibold ml-2"><i class="ph ph-warning"></i> No inventory match</span>` : '';
    
@@ -1100,11 +1350,11 @@
        const typeLabel = req.staffType === 'FT' ? 'Full-Time' : (req.staffType === 'PT' ? 'Part-Time' : 'Unknown');
    
        return `<article class="bg-white border-2 border-slate-200 rounded-2xl overflow-hidden shadow-md hover:shadow-lg transition-shadow ${req.status==='Complete'?'border-l-4 border-l-emerald-500':''}">
-           <button class="w-full px-6 py-4 flex justify-between items-center gap-4 hover:bg-slate-50 text-left" onclick="toggleRequestCard(${cardId})" aria-expanded="${isExpanded}">
+           <button class="w-full px-6 py-4 flex justify-between items-center gap-4 hover:bg-slate-50 text-left" data-action="toggleRequestCard" data-param="${cardId}" aria-expanded="${isExpanded}">
                <div class="flex items-center gap-3 min-w-0">
                    <span class="font-mono text-xs font-bold text-indigo-700 bg-indigo-50 px-2 py-1 rounded-md border border-indigo-100 shrink-0">${escapeHtml(req.requestId)}</span>
                    <span class="text-sm font-bold truncate">${escapeHtml(req.staffName)}</span>
-                   <span class="text-xs text-slate-400 font-semibold hidden sm:inline shrink-0">${typeLabel} - ${req.dateCreated}</span>
+                   <span class="text-xs text-slate-400 font-semibold hidden sm:inline shrink-0">${typeLabel} - ${escapeHtml(req.dateCreated)}</span>
                </div>
                <div class="flex items-center gap-2 shrink-0">
                    <span class="text-xs text-slate-500 font-semibold hidden md:inline">${lineCount} item${lineCount===1?'':'s'} - ${fulfilledUnits}/${totalUnits} units</span>
@@ -1126,7 +1376,7 @@
        const arch = document.getElementById("archiveRequestsContainer");
        pend.innerHTML = ""; arch.innerHTML = "";
        let pCount = 0, rCount = 0;
-       const search = (document.getElementById("archiveSearch").value || "").toLowerCase();
+       const search = (document.getElementById("archiveSearch").value || "").toLowerCase().trim();
    
        let pendingHtml = "";
        let archiveHtml = "";
@@ -1134,7 +1384,7 @@
        requestList.forEach(req => {
            if (req.status === 'Complete' || req.status === 'Empty') {
                rCount++;
-               if (`${req.requestId} ${req.staffName}`.toLowerCase().includes(search)) {
+               if (`${req.requestId} ${req.staffName} ${req.items.map(i => i.ItemName).join(' ')}`.toLowerCase().includes(search)) {
                    archiveHtml += generateRequestCard(req);
                }
            } else {
@@ -1144,7 +1394,7 @@
        });
    
        pend.innerHTML = pendingHtml;
-       arch.innerHTML = archiveHtml;
+       arch.innerHTML = archiveHtml || `<div class="text-center py-8 text-sm text-slate-400 italic">${rCount === 0 ? 'No completed requests yet.' : 'No archived requests match your search.'}</div>`;
    
        document.getElementById("navPendingCount").innerText = pCount;
        document.getElementById("resolvedCountBadge").innerText = rCount;
@@ -1158,6 +1408,13 @@
    // ================================================================
    // STORAGE ROOM
    // ================================================================
+   let archiveSearchTimeout;
+
+   function triggerArchiveSearch() {
+       clearTimeout(archiveSearchTimeout);
+       archiveSearchTimeout = setTimeout(() => renderRequests(), 150);
+   }
+
    function triggerShelfSearch(val) {
        clearTimeout(shelfSearchTimeout);
        shelfSearchTimeout = setTimeout(() => {
@@ -1202,7 +1459,7 @@
     if (items.length === 0) {
         container.innerHTML = `<div class="text-center py-8">
             <p class="text-sm text-slate-400 italic mb-4">No items in this bin yet.</p>
-            <button onclick="openAddItemModal('${binId}')" class="px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 btn-hover inline-flex items-center gap-2">
+            <button data-action="openAddItemModal" data-param="${binId}" class="px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 btn-hover inline-flex items-center gap-2">
                 <i class="ph ph-plus"></i> Add First Item
             </button>
         </div>`;
@@ -1221,14 +1478,14 @@
                 <p class="text-xs text-slate-500 font-mono">${escapeHtml(sizeStr)} ${item.Style && item.Style !== 'Standard' ? `(${escapeHtml(item.Style)})` : ''}</p>
             </div>
             <div class="flex items-center gap-2">
-                <button onclick="quickAdjust('${item.OBJECTID}', -1)" aria-label="Decrease stock" class="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 font-bold flex items-center justify-center border border-slate-200">-</button>
+                <button data-action="quickAdjust" data-id="${item.OBJECTID}" data-delta="-1" ${stock > 0 ? '' : 'disabled'} aria-label="Decrease stock" class="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 font-bold flex items-center justify-center border border-slate-200 ${stock > 0 ? '' : 'opacity-40 cursor-not-allowed'}">-</button>
                 <span class="bin-stock-badge ${badgeClass}">${stock}</span>
-                <button onclick="quickAdjust('${item.OBJECTID}', 1)" aria-label="Increase stock" class="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 font-bold flex items-center justify-center border border-slate-200">+</button>
-                <button onclick="openAdjustForItem('${item.OBJECTID}')" aria-label="Bulk adjust" class="w-7 h-7 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-600 flex items-center justify-center border border-indigo-200"><i class="ph ph-wrench text-sm"></i></button>
+                <button data-action="quickAdjust" data-id="${item.OBJECTID}" data-delta="1" aria-label="Increase stock" class="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 font-bold flex items-center justify-center border border-slate-200">+</button>
+                <button data-action="openAdjustForItem" data-param="${item.OBJECTID}" aria-label="Bulk adjust" class="w-7 h-7 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-600 flex items-center justify-center border border-indigo-200><i class="ph ph-wrench text-sm"></i></button>
             </div>
         </div>`;
     }).join('') + `
-    <button onclick="openAddItemModal('${binId}')" class="w-full mt-3 px-4 py-3 rounded-xl text-sm font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 border-2 border-dashed border-slate-300 btn-hover flex items-center justify-center gap-2">
+    <button data-action="openAddItemModal" data-param="${binId}" class="w-full mt-3 px-4 py-3 rounded-xl text-sm font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 border-2 border-dashed border-slate-300 btn-hover flex items-center justify-center gap-2">
         <i class="ph ph-plus"></i> Add Another Item to ${escapeHtml(bin.label)}
     </button>`;
 }
@@ -1244,9 +1501,12 @@
        try {
            const item = inventoryIndex.get(objectIdStr);
            if (!item) return;
-           const oldStock = item.Stock ?? 0;
+           const oldStock = Number(item.Stock ?? 0);
            const newStock = Math.max(0, oldStock + delta);
-           if (newStock === oldStock) return;
+           if (newStock === oldStock) {
+               showToast('Stock is already at zero.', 'warn');
+               return;
+           }
    
            const success = await AGOLClient.updateInventory(item.OBJECTID, {
                Stock: newStock,
@@ -1268,7 +1528,7 @@
             renderShelf();
             renderAuditTable();
            } else {
-               alert("Stock update failed. Please try again.");
+               showToast("Stock update failed. Please try again.", 'error');
            }
        } finally {
            inFlightAdjustments.delete(objectIdStr);
@@ -1289,28 +1549,36 @@
    }
    
    async function confirmAdjust() {
-       const { objectId } = currentContext;
+       if (adjustInFlight) return;
+       const { objectId } = currentContext || {};
        const item = inventoryIndex.get(String(objectId));
        if (!item) return;
        const type = document.getElementById("adjustType").value;
        const qty = parseInt(document.getElementById("adjustQty").value);
-       if (isNaN(qty) || qty <= 0) return alert("Enter a valid quantity.");
-       const oldStock = item.Stock ?? 0;
+       if (isNaN(qty) || qty <= 0) { showToast("Enter a valid quantity.", 'warn'); return; }
+       const oldStock = Number(item.Stock ?? 0);
        const change = type === 'add' ? qty : -qty;
        const newStock = oldStock + change;
-       if (newStock < 0) return alert("Cannot remove more than available.");
+       if (newStock < 0) { showToast("Cannot remove more than available.", 'warn'); return; }
    
        const note = document.getElementById("adjustNotes").value || 'Manual adjustment';
-       const success = await AGOLClient.updateInventory(item.OBJECTID, { Stock: newStock, LastAct: note });
+       adjustInFlight = true;
+       let success = false;
+       try {
+           success = await AGOLClient.updateInventory(item.OBJECTID, { Stock: newStock, LastAct: note });
+       } finally {
+           adjustInFlight = false;
+       }
    
        if (success) {
            item.Stock = newStock;
            logTransaction(type === 'add' ? "StockAdded" : "StockRemoved", `${item.ItemName} (${item.Style}) ${formatSize(item.Size1, item.Size2)}`, change, oldStock, newStock, getCurrentUserName(), note);
+           showToast(`${type === 'add' ? 'Added' : 'Removed'} ${qty} × ${item.ItemName}.`, 'success');
            closeModal('adjustModal');
            renderShelf();
            renderAuditTable();
        } else {
-           alert("Stock update failed. Please try again.");
+           showToast("Stock update failed. Please try again.", 'error');
        }
    }
    
@@ -1351,18 +1619,19 @@
    }
    
    async function confirmAddItem() {
+       if (!currentContext) return;
        const { binId } = currentContext;
        
        const itemName = document.getElementById("addItemName").value.trim();
-       if (!itemName) return alert("Item name is required.");
+       if (!itemName) { showToast("Item name is required.", 'warn'); return; }
        
        const stock = parseInt(document.getElementById("addStock").value) || 0;
-       if (stock < 0) return alert("Stock cannot be negative.");
+       if (stock < 0) { showToast("Stock cannot be negative.", 'warn'); return; }
        
        const reorder = parseInt(document.getElementById("addReorder").value) || 5;
        const notes = document.getElementById("addNotes").value.trim();
        
-       const confirmBtn = document.querySelector('#addItemModal button[onclick="confirmAddItem()"]');
+       const confirmBtn = document.querySelector('#addItemModal button[data-action="confirmAddItem"]');
        confirmBtn.disabled = true;
        confirmBtn.innerText = "Creating...";
        
@@ -1400,13 +1669,13 @@
                renderShelf();
                renderAuditTable();
                
-               alert(`Successfully added "${itemName}" to ${binId}!`);
+               showToast(`Added "${itemName}" to ${binId}.`, 'success');
            } else {
-               alert("Failed to create item. Please try again.");
+               showToast("Failed to create item. Please try again.", 'error');
            }
        } catch (error) {
            console.error('Add item error:', error);
-           alert("An error occurred while creating the item.");
+           showToast("An error occurred while creating the item.", 'error');
        } finally {
            confirmBtn.disabled = false;
            confirmBtn.innerText = "Create Item";
@@ -1416,7 +1685,7 @@
    function renderShelf() {
        const tabs = document.getElementById("shelfTabs");
        tabs.innerHTML = Object.keys(shelfLayout).map(k => `
-           <button onclick="switchShelf('${k}')" class="px-4 py-2 rounded-xl text-sm font-bold whitespace-nowrap transition-all ${currentShelf === k ? 'bg-slate-900 text-white shadow-md' : 'bg-white text-slate-600 border-2 border-slate-300 hover:bg-slate-50'}">
+           <button data-action="switchShelf" data-param="${k}" class="px-4 py-2 rounded-xl text-sm font-bold whitespace-nowrap transition-all ${currentShelf === k ? 'bg-slate-900 text-white shadow-md' : 'bg-white text-slate-600 border-2 border-slate-300 hover:bg-slate-50'}">
                ${shelfLayout[k].title}
            </button>
        `).join('');
@@ -1505,7 +1774,7 @@
        const t = document.getElementById("auditType").value;
        let html = "";
        actionLog.forEach(log => {
-           if ((log.itemName.toLowerCase().includes(s) || (log.notes && log.notes.toLowerCase().includes(s))) && (t === "All" || log.actionType === t)) {
+           if (((log.itemName || '').toLowerCase().includes(s) || (log.notes && log.notes.toLowerCase().includes(s))) && (t === "All" || log.actionType === t)) {
                let b = "bg-slate-100 text-slate-700 border border-slate-200", icon = "ph-file-text";
                if (log.actionType.includes("Stock") && log.qtyChange > 0) { b = "bg-emerald-50 text-emerald-700 border border-emerald-200"; icon = "ph-package"; }
                if (log.actionType.includes("Removed")) { b = "bg-rose-50 text-rose-700 border border-rose-200"; icon = "ph-warning"; }
@@ -1523,6 +1792,10 @@
                </tr>`;
            }
        });
+       if (!html) {
+           const filtered = s !== '' || t !== 'All';
+           html = `<tr><td colspan="7" class="px-6 py-12 text-center text-sm text-slate-400 italic">${filtered ? 'No activity matches your filters.' : 'No activity recorded yet. Stock changes, fulfillments, and handovers will appear here.'}</td></tr>`;
+       }
        tbody.innerHTML = html;
    }
    
@@ -1531,7 +1804,7 @@
        const rows = actionLog.map(l => 
            `"${sanitizeForCSV(l.timestamp)}","${sanitizeForCSV(l.actionType)}","${sanitizeForCSV(l.itemName)}",${l.qtyChange},${l.stockBefore},${l.stockAfter},"${sanitizeForCSV(l.performedBy)}","${sanitizeForCSV(l.notes)}"`
        );
-       const csv = [headers, ...rows].join('\n');
+       const csv = '\uFEFF' + [headers, ...rows].join('\n');
        const blob = new Blob([csv], { type: 'text/csv' });
        const url = URL.createObjectURL(blob);
        const a = document.createElement('a');
@@ -1541,6 +1814,42 @@
        URL.revokeObjectURL(url);
    }
    
+    // Export the full inventory / stock sheet as a CSV download.
+    function exportInventoryCSV() {
+        const headers = "ItemName,Style,Size1,Size2,Category,Stock,Reorder,LastUpdated";
+        const rows = [];
+        try {
+            const invResult = AGOLClient.queryInventory();
+            if (!invResult.success) return;
+            const data = invResult.data || [];
+            for (const item of data) {
+                const stock = Number(item.Stock ?? 0);
+                const reorder = Number(item.Reorder ?? 5);
+                const lastUpdated = String(item.lastUpdated ?? Date.now());
+                rows.push([
+                    escapeHtml(item.ItemName),
+                    item.Style || 'Standard',
+                    item.Size1 || '',
+                    item.Size2 || 'N/A',
+                    item.Category || 'General',
+                    stock,
+                    reorder,
+                    lastUpdated
+                ]);
+            }
+        } catch (e) {
+            console.error('Export inventory failed:', e);
+        }
+        const csv = '\uFEFF' + [headers, ...rows].join('\n');
+        const blob = new Blob([csv], { type: 'text/csv' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `inventory-stock-${Date.now()}.csv`;
+        a.click();
+        URL.revokeObjectURL(url);
+    }
+
    function renderAll() {
        renderRequests();
        renderShelf();
@@ -1550,6 +1859,24 @@
    // ================================================================
    // EVENT DELEGATION
    // ================================================================
+   const tablist = document.querySelector('nav[role="tablist"]');
+   if (tablist) {
+       tablist.addEventListener('keydown', (e) => {
+           if (!['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(e.key)) return;
+           const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+           const idx = tabs.indexOf(document.activeElement);
+           if (idx === -1) return;
+           e.preventDefault();
+           let next = idx;
+           if (e.key === 'ArrowRight') next = (idx + 1) % tabs.length;
+           else if (e.key === 'ArrowLeft') next = (idx - 1 + tabs.length) % tabs.length;
+           else if (e.key === 'Home') next = 0;
+           else if (e.key === 'End') next = tabs.length - 1;
+           tabs[next].focus();
+           tabs[next].click();
+       });
+   }
+
    document.addEventListener('click', (e) => {
        const binCard = e.target.closest('.bin-card');
        if (binCard) {
@@ -1575,6 +1902,78 @@
    });
    
    // ================================================================
+
+function switchShelf(k) {
+        currentShelf = k;
+        renderShelf();
+    }
+
+// ================================================================
+// DATA-ACTION DELEGATION (replaces inline onclick + window.* exposure)
+// ================================================================
+const ACTION_HANDLERS = {
+    handleSignIn,
+    handleSignOut,
+    switchTab,
+    openInviteModal,
+    toggleArchive,
+    clearShelfSearch,
+    exportAuditCSV,
+    exportInventoryCSV,
+    closeModal,
+    confirmFulfill,
+    sendInvite,
+    confirmAdjust,
+    confirmAddItem,
+    openBinDetail,
+    quickAdjust,
+    openAddItemModal,
+    openAdjustForItem,
+    openFulfill,
+    toggleRequestCard,
+    triggerShelfSearch,
+    copyFromExisting,
+    retryLoad,
+    switchShelf,
+};
+
+document.addEventListener('click', (e) => {
+    const target = e.target.closest('[data-action]');
+    if (!target) return;
+    const action = target.getAttribute('data-action');
+    const handler = ACTION_HANDLERS[action];
+    if (!handler) return;
+    e.preventDefault();
+    // Collect multi-param data-* attributes as positional args
+    const args = [];
+    for (const attr of target.attributes) {
+        if (attr.name === 'data-param' || attr.name === 'data-id' ||
+            attr.name === 'data-req-id' || attr.name === 'data-idx' ||
+            attr.name === 'data-delta' || attr.name === 'data-type') {
+            args.push(attr.value);
+        }
+    }
+    handler(...args);
+});
+
+document.addEventListener('input', (e) => {
+    const target = e.target.closest('[data-action]');
+    if (!target) return;
+    const handler = ACTION_HANDLERS[target.getAttribute('data-action')];
+    if (!handler) return;
+    const param = target.getAttribute('data-param');
+    handler(param === 'self' ? target.value : param);
+});
+
+document.addEventListener('change', (e) => {
+    const target = e.target.closest('[data-action]');
+    if (!target) return;
+    const handler = ACTION_HANDLERS[target.getAttribute('data-action')];
+    if (!handler) return;
+    const param = target.getAttribute('data-param');
+    handler(param === 'self' ? target.value : param);
+});
+
    // OAUTH HANDLERS
    // ================================================================
    function setAuthUI(signedIn) {
@@ -1603,19 +2002,20 @@
    }
    
    function onSignedOut() {
+       showLoading(false);
        setAuthUI(false);
    }
    
    function handleSignIn() {
        if (!oauthInfo) {
-           alert("Authentication is still loading.");
+           showToast("Authentication is still loading. Please try again in a moment.", 'info');
            return;
        }
        IdentityManager.getCredential(oauthInfo.portalUrl + "/sharing")
            .then(credential => onSignedIn(credential))
            .catch(error => {
                console.error("Sign-in error:", error);
-               alert("Sign-in failed. Please try again.");
+               showToast("Sign-in failed. Please try again.", 'error');
            });
    }
    
@@ -1644,35 +2044,5 @@
          });
    
    // ================================================================
-   // GLOBAL EXPOSURE
-   // ================================================================
-   window.handleSignIn = handleSignIn;
-   window.handleSignOut = handleSignOut;
-   window.switchTab = switchTab;
-   window.openInviteModal = openInviteModal;
-   window.toggleArchive = toggleArchive;
-   window.renderRequests = renderRequests;
-   window.exportAuditCSV = exportAuditCSV;
-   window.renderAuditTable = renderAuditTable;
-   window.closeModal = closeModal;
-   window.confirmFulfill = confirmFulfill;
-   window.sendInvite = sendInvite;
-   window.confirmAdjust = confirmAdjust;
-   window.triggerShelfSearch = triggerShelfSearch;
-   window.clearShelfSearch = clearShelfSearch;
-   window.openFulfill = openFulfill;
-   window.toggleRequestCard = toggleRequestCard;
-   window.renderShelf = renderShelf;
-   window.openBinDetail = openBinDetail;
-   window.quickAdjust = quickAdjust;
-   window.openAddItemModal = openAddItemModal;
-   window.confirmAddItem = confirmAddItem;
-   window.openAdjustForItem = openAdjustForItem;
-   window.updateUserDisplay = updateUserDisplay;
-   window.copyFromExisting = copyFromExisting;
-   window.retryLoad = retryLoad;
-   
-   window.switchShelf = function(k) {
-       currentShelf = k;
-       renderShelf();
-   };
+// Global variables are intentionally not exposed to window. All functions
+// referenced via onclick in index.html remain in module scope.
