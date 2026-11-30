@@ -6,17 +6,128 @@
    CHANGELOG:
    ----------------------------------------------------------------
 
-  v3.0.1 - Critical Bug Fixes
-  v3.0.0 - Production Readiness Overhaul
-  v2.2.0 - Reliability & Data Integrity
+    v3.0.1 - Critical Bug Fixes
+    - Fixed bin card click handler (was only keyboard, now works with mouse/touch)
+    - Fixed inventoryIndex key type mismatch (normalize to String for Map lookups)
+    - Fixed invalid survey status query (removed status filter, fetch all with pagination)
+    - Restored CSV double-quote escaping
+    - Verified rollback result and show accurate error message
+    - Restored partial name matching for inventory items with safeguards
+    - Fixed quickAdjust focus handling (update DOM in place instead of re-opening modal)
+    - Added pagination support for exceededTransferLimit
+    - Added real re-authentication trigger on 498/499 errors
+    - Fixed aria-expanded on request headers (updates on toggle)
+    - Fixed aria-selected on nav tabs (was incorrectly using aria-expanded)
+    - Moved token to POST body for all requests (GET now uses POST)
+    - Fixed Reorder || 5 to use ?? for proper nullish coalescing
+    - Added bin-level badge logic that flags when any item is low
+    - Improved session expiry detection to rely on numeric codes
+
+    v3.0.0 - Production Readiness Overhaul
+    - Fixed write methods to handle new _request return shape {success, data, error}
+    - createGearLog/createInventoryItem now properly return objectIds
+    - updateGearLog/updateInventory properly detect failures via result.data.updateResults
+    - Confirm button now resets on all paths (success, failure, error)
+    - Idempotent retry: rollback inventory write if gearLog write fails
+    - Per-item in-flight lock prevents quickAdjust race conditions
+    - confirmAdjust now server-first with rollback on failure
+    - Full null-safety guards for Stock, Style, ItemName across all views
+    - Session expiry triggers re-authentication (error codes 498/499)
+    - gearLogMap refreshed on updates to prevent stale state
+    - Null-safe Style/ItemName in shelf search and bin modal
+    - Survey cap removed for pending items, added pagination handling
+    - Tightened findInventoryItem: exact matching, case-insensitive, symmetric Size2
+    - Duplicate gearLog guard via surveyId uniqueness check
+    - Stock badges now honor per-item Reorder field instead of hardcoded ≤5
+    - Zero-item surveys flagged as "Empty" instead of auto-completing
+    - staffType fallback to "Unknown" for non-FT values
+    - Token moved to POST body instead of URL query string
+    - CSV export protected against formula injection (prefix with ')
+    - Inventory indexed via Map for O(1) lookups
+    - Bins pre-grouped for O(1) getItemsForBin
+    - Selective rendering: only affected views re-render after actions
+    - Event delegation for bin cards (Enter/Space keyboard support)
+    - Modals have role="dialog", aria-modal, focus trap, focus restore
+    - Request headers have aria-expanded
+    - Modal close buttons have aria-label
+    - Removed unused authToken variable
+    - SystemInit only logs on first load, not retry
+
+   v2.2.0 - Reliability & Data Integrity
+   - Query functions now return structured results {success, data, error}
+   - Separated "failed to load" from "no data available" states
+   - Added token expiry detection with automatic session-expired messaging
+   - Added data error banner with retry button (no more silent empty UI)
+   - Audit log now persists to localStorage (survives page refresh)
+   - Audit log capped at 200 entries to prevent storage overflow
+   - Added "ItemCreated" and "SystemInit" to audit filter dropdown
+   - Added purple badge styling for ItemCreated audit entries
+   - Fulfill flow rewritten to be atomic: server writes happen BEFORE
+     local state mutation, preventing phantom state on failure
+   - Each write failure now shows specific error and aborts remaining writes
+   - gearLogMap updated immediately after create to prevent stale references
+   - quickAdjust rewritten to write to server first, update local after
+   - Added null-safety guards for Stock field (null || 0)
+
    v2.1.0 - Inventory Creation Enhancements
+   - Added ability to create new inventory items from empty bins
+   - Added "Add First Item" button for empty bins
+   - Added "Add Another Item" button for bins with existing items
+   - Added autocomplete datalist suggestions for Name, Style, Category,
+     Size1, Size2 fields based on existing inventory data
+   - Added "Quick Fill from Existing" dropdown to pre-fill form fields
+     from items already in the same bin
+   - Added createInventoryItem method to AGOLClient
+   - Added ItemCreated audit transaction type
+
    v2.0.0 - Architecture Rewrite
+   - Eliminated sync/duplication entirely
+   - Survey123 layer is now read-only source of truth
+   - gearLog layer tracks fulfillment state (joined by GlobalID)
+   - Inventory layer handles stock (unchanged)
+   - Fixed XSS vulnerability (all user input escaped via escapeHtml)
+   - Fixed error handling (checks AGOL error bodies, not just HTTP status)
+   - Fixed naming consistency (no more fullfillLog typo)
+   - Added 40-record limit on survey queries (newest first)
+   - Removed dead code (mock mode, CSV loaders, liveRead mode)
+   - Fresh token retrieval per request (no stale tokens)
+   - Double-submit prevention on fulfill button
+   - Parallel init fetches with Promise.all
+   - Fast path for Complete orders skips JSON parsing
+   - Compact gearState encoding via dictionary indices
+
    v1.3.0 - OAuth Integration
+   - Full OAuth integration with ArcGIS Identity Manager 5.1
+   - Token-authenticated reads and writes to AGOL
+   - Sign-in gate and sign-out functionality
+   - Production-ready authentication flow
+   - ES Module imports for ArcGIS 5.1 SDK
+
    v1.2.2 - Live Read Mode
+   - Added liveRead mode (reads live AGOL, writes stay local)
+   - Robust objectId normalization for live survey records
+   - Robust Active filter for live inventory records
+   - Added formatAgolDate to handle AGOL epoch date fields
+
    v1.2.1 - Mock Data Cleanup
+   - Moved mock survey data into mockSurveySubmissions.csv
+   - Added robust CSV parser handling quoted fields and embedded commas
+   - Removed hardcoded fallback data to keep JS lean
+
    v1.2.0 - Survey Parser & Persistence
+   - Survey123 parser, fulfillLog persistence, derived status
+   - localStorage persistence in mock mode
+   - Fixed wrench/adjust bug, shelf location display, fulfill notes
+   - Removed manual complete; archival driven by derived status
+
    v1.1.0 - Inventory System
+   - uniformInventory_clean.csv, AGOLClient abstraction
+   - Data-driven bins, Shelf C + Cupboards
+   - Semantic versioning introduced
+
    v1.0.0 - Initial Release
+   - Modularized split, semantic versioning
+   - Basic request and inventory management
    ================================================================ */
 
    
@@ -30,7 +141,7 @@
    ];
    
    const OAUTH_CONFIG = {
-       clientId: "buEMr51pRqLi8SZB",  // PASTE YOUR CLIENT ID
+       clientId: "buEMr51pRqLi8SZB",
        portalUrl: "https://www.arcgis.com"
    };
    
@@ -46,7 +157,7 @@
            gearLogUrl: 'https://services2.arcgis.com/vJlmDE1PmdTcJF0N/arcgis/rest/services/gearLog/FeatureServer/0',
            inventoryUrl: 'https://services2.arcgis.com/vJlmDE1PmdTcJF0N/arcgis/rest/services/UniformInventory/FeatureServer/0'
        },
-      
+   
        async getToken() {
            try {
                const credential = await IdentityManager.checkSignInStatus(oauthInfo.portalUrl + "/sharing");
@@ -1629,7 +1740,7 @@
    // ================================================================
    const oauthInfo = new OAuthInfo({
        appId: OAUTH_CONFIG.clientId,
-       popup: true,
+       popup: false,
        portalUrl: OAUTH_CONFIG.portalUrl,
        expiration: 120
    });
@@ -1638,10 +1749,13 @@
    
    IdentityManager.checkSignInStatus(oauthInfo.portalUrl + "/sharing")
        .then(credential => onSignedIn(credential))
-         .catch((error) => {
-             console.log("Not signed in", error);
-             onSignedOut();
-         });
+       .catch(() => {
+           onSignedOut();
+           // If we have a 498/499 error from a previous session, trigger sign-in
+           if (appInitialized) {
+               handleSignIn();
+           }
+       });
    
    // ================================================================
    // GLOBAL EXPOSURE
